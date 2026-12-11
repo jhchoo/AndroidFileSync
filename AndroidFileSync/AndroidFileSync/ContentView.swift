@@ -969,16 +969,22 @@ struct ContentView: View {
             mouseNavCoordinator.stop()
         }
         .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-            var fileURLs: [URL] = []
+            let lock = NSLock()
+            var indexedURLs: [(Int, URL)] = []
             let group = DispatchGroup()
-            for provider in providers {
+            for (index, provider) in providers.enumerated() {
                 group.enter()
                 _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                    if let u = url { fileURLs.append(u) }
+                    if let u = url {
+                        lock.lock()
+                        indexedURLs.append((index, u))
+                        lock.unlock()
+                    }
                     group.leave()
                 }
             }
             group.notify(queue: .main) {
+                let fileURLs = indexedURLs.sorted { $0.0 < $1.0 }.map(\.1)
                 if !fileURLs.isEmpty {
                     if let filter = activeAppFilter {
                         // User is in the App Manager!
@@ -2508,10 +2514,20 @@ struct ContentView: View {
         }
     }
 
+    private nonisolated static func fullDevicePath(fileName: String, devicePath: String) -> String {
+        let nfcDir = devicePath.precomposedStringWithCanonicalMapping
+        let (safeName, _) = FileNameHelper.getSafeFilename(fileName)
+        let nfcName = safeName.precomposedStringWithCanonicalMapping
+        return nfcDir.hasSuffix("/")
+            ? nfcDir + nfcName
+            : nfcDir + "/" + nfcName
+    }
+
     private func handleUpload(urls: [URL], destinationPath: String? = nil) {
         let manager = self.uploadManager
         let rawPath = destinationPath ?? self.currentPath
         let path = rawPath.precomposedStringWithCanonicalMapping
+        let adb = ADBManager.getADBPath()
 
         // Show immediate feedback so the user doesn't stare at a blank screen
         Task { @MainActor in
@@ -2520,169 +2536,269 @@ struct ContentView: View {
         }
 
         Task {
-            AppLogger.log("📂 [handleUpload] Starting upload for \(urls.count) URLs. Target destination path: \(path)")
-            var allItems: [(localPath: String, fileName: String, fileSize: UInt64, devicePath: String)] = []
-            var remoteDirsToCreate: Set<String> = []
+            let prepared = await Task.detached(priority: .userInitiated) { () -> (
+                items: [(localPath: String, fileName: String, fileSize: UInt64, devicePath: String)],
+                remoteDirsToCreate: Set<String>,
+                existingRawPaths: Set<String>,
+                existingNFCPaths: Set<String>
+            ) in
+                AppLogger.log("📂 [handleUpload] Starting upload for \(urls.count) URLs. Target destination path: \(path)")
+                var allItems: [(localPath: String, fileName: String, fileSize: UInt64, devicePath: String)] = []
+                var remoteDirsToCreate: Set<String> = []
+                var recursiveSearchRoots: Set<String> = []
+                var shallowSearchDirs: Set<String> = []
 
-            for url in urls {
-                var isDir: ObjCBool = false
-                guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
-                    AppLogger.log("⚠️ [handleUpload] File does not exist at local path: \(url.path)", level: .warning)
-                    continue
-                }
+                let trimmedTargetPath = (path.hasSuffix("/") && path.count > 1) ? String(path.dropLast()) : path
 
-                if isDir.boolValue {
-                    AppLogger.log("📂 [handleUpload] Processing local directory: \(url.path)")
-                    let basePath = url.path
-                    let (safeFolderName, _) = FileNameHelper.getSafeFilename(url.lastPathComponent)
-                    let nfcFolderName = safeFolderName.precomposedStringWithCanonicalMapping
-                    let trimmedPath = (path.hasSuffix("/") && path.count > 1) ? String(path.dropLast()) : path
-                    let destFolderName = (trimmedPath as NSString).lastPathComponent.precomposedStringWithCanonicalMapping
-                    let isSameFolder = destFolderName.caseInsensitiveCompare(nfcFolderName) == .orderedSame
-                    let remoteFolderBase = isSameFolder
-                        ? trimmedPath
-                        : (trimmedPath.hasSuffix("/") ? trimmedPath : trimmedPath + "/") + nfcFolderName
-                    remoteDirsToCreate.insert(remoteFolderBase)
-
-                    guard let enumerator = FileManager.default.enumerator(
-                        at: url,
-                        includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey],
-                        options: []
-                    ) else {
-                        AppLogger.log("⚠️ [handleUpload] Failed to create directory enumerator for: \(url.path)", level: .warning)
+                for url in urls {
+                    var isDir: ObjCBool = false
+                    guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
+                        AppLogger.log("⚠️ [handleUpload] File does not exist at local path: \(url.path)", level: .warning)
                         continue
                     }
 
-                    var folderFilesCount = 0
-                    while let fileURL = enumerator.nextObject() as? URL {
-                        guard let rv = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey]) else {
+                    if isDir.boolValue {
+                        AppLogger.log("📂 [handleUpload] Processing local directory: \(url.path)")
+                        let basePath = url.path
+                        let (safeFolderName, _) = FileNameHelper.getSafeFilename(url.lastPathComponent)
+                        let nfcFolderName = safeFolderName.precomposedStringWithCanonicalMapping
+                        let destFolderName = (trimmedTargetPath as NSString).lastPathComponent.precomposedStringWithCanonicalMapping
+                        let isSameFolder = destFolderName.caseInsensitiveCompare(nfcFolderName) == .orderedSame
+                        let remoteFolderBase = isSameFolder
+                            ? trimmedTargetPath
+                            : (trimmedTargetPath.hasSuffix("/") ? trimmedTargetPath : trimmedTargetPath + "/") + nfcFolderName
+                        remoteDirsToCreate.insert(remoteFolderBase)
+
+                        if isSameFolder {
+                            shallowSearchDirs.insert(remoteFolderBase)
+                        } else {
+                            recursiveSearchRoots.insert(remoteFolderBase)
+                        }
+
+                        guard let enumerator = FileManager.default.enumerator(
+                            at: url,
+                            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey],
+                            options: []
+                        ) else {
+                            AppLogger.log("⚠️ [handleUpload] Failed to create directory enumerator for: \(url.path)", level: .warning)
                             continue
                         }
 
-                        let isDir = rv.isDirectory ?? false
-                        if isDir {
-                            continue
+                        var folderFilesCount = 0
+                        while let fileURL = enumerator.nextObject() as? URL {
+                            guard let rv = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey]) else {
+                                continue
+                            }
+
+                            let isSubDir = rv.isDirectory ?? false
+                            if isSubDir {
+                                continue
+                            }
+
+                            guard rv.isRegularFile == true else { continue }
+
+                            let relativeRaw = String(fileURL.path.dropFirst(basePath.count + 1))
+                            let relativeComponents = relativeRaw.split(separator: "/").map { part -> String in
+                                let (safePart, _) = FileNameHelper.getSafeFilename(String(part))
+                                return safePart.precomposedStringWithCanonicalMapping
+                            }
+                            guard !relativeComponents.isEmpty else { continue }
+
+                            let fileName = relativeComponents.last!
+                            let subDirs = relativeComponents.dropLast()
+                            let remoteDir = subDirs.isEmpty
+                                ? remoteFolderBase
+                                : (remoteFolderBase.hasSuffix("/") ? remoteFolderBase : remoteFolderBase + "/") + subDirs.joined(separator: "/")
+                            remoteDirsToCreate.insert(remoteDir)
+                            if isSameFolder {
+                                shallowSearchDirs.insert(remoteDir)
+                            }
+
+                            let size = UInt64(rv.fileSize ?? 0)
+                            allItems.append((localPath: fileURL.path, fileName: fileName, fileSize: size, devicePath: remoteDir))
+                            folderFilesCount += 1
                         }
-
-                        guard rv.isRegularFile == true else { continue }
-
-                        let relativeRaw = String(fileURL.path.dropFirst(basePath.count + 1))
-                        let relativeComponents = relativeRaw.split(separator: "/").map { part -> String in
-                            let (safePart, _) = FileNameHelper.getSafeFilename(String(part))
-                            return safePart.precomposedStringWithCanonicalMapping
-                        }
-                        guard !relativeComponents.isEmpty else { continue }
-
-                        let fileName = relativeComponents.last!
-                        let subDirs = relativeComponents.dropLast()
-                        let remoteDir = subDirs.isEmpty
-                            ? remoteFolderBase
-                            : (remoteFolderBase.hasSuffix("/") ? remoteFolderBase : remoteFolderBase + "/") + subDirs.joined(separator: "/")
-                        remoteDirsToCreate.insert(remoteDir)
-
-                        let size = UInt64(rv.fileSize ?? 0)
-                        allItems.append((localPath: fileURL.path, fileName: fileName, fileSize: size, devicePath: remoteDir))
-                        folderFilesCount += 1
-                    }
-                    AppLogger.log("📂 [handleUpload] Enumerated directory: \(url.path) — found \(folderFilesCount) files")
-                } else {
-                    AppLogger.log("📂 [handleUpload] Processing local file: \(url.path)")
-                    guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-                          let size = attrs[.size] as? UInt64 else {
-                        AppLogger.log("⚠️ [handleUpload] Failed to retrieve attributes for local file: \(url.path)", level: .warning)
-                        continue
-                    }
-                    let (safeFileName, _) = FileNameHelper.getSafeFilename(url.lastPathComponent)
-                    let nfcFileName = safeFileName.precomposedStringWithCanonicalMapping
-                    allItems.append((localPath: url.path, fileName: nfcFileName, fileSize: size, devicePath: path))
-                }
-            }
-
-            AppLogger.log("📂 [handleUpload] Collected \(allItems.count) files to upload.")
-
-            guard !allItems.isEmpty else {
-                AppLogger.log("⚠️ [handleUpload] No files collected for upload. Exiting.", level: .warning)
-                await MainActor.run { manager.isPreparing = false }
-                return
-            }
-
-            let adb = ADBManager.getADBPath()
-
-            func fullDevicePath(_ item: (localPath: String, fileName: String, fileSize: UInt64, devicePath: String)) -> String {
-                let nfcDir = item.devicePath.precomposedStringWithCanonicalMapping
-                let (safeName, _) = FileNameHelper.getSafeFilename(item.fileName)
-                let nfcName = safeName.precomposedStringWithCanonicalMapping
-                return nfcDir.hasSuffix("/")
-                    ? nfcDir + nfcName
-                    : nfcDir + "/" + nfcName
-            }
-
-            await MainActor.run {
-                manager.preparingMessage = "Checking for conflicts (\(allItems.count) files)…"
-            }
-
-            var conflictingPaths = Set<String>()
-            let allDevicePaths = allItems.map { fullDevicePath($0) }
-            let chunkSize = 50
-            for chunkStart in stride(from: 0, to: allDevicePaths.count, by: chunkSize) {
-                let chunkEnd = min(chunkStart + chunkSize, allDevicePaths.count)
-                let chunk = Array(allDevicePaths[chunkStart..<chunkEnd])
-                
-                let checks = chunk.flatMap { path -> [String] in
-                    let nfc = path.precomposedStringWithCanonicalMapping
-                    let nfd = path.decomposedStringWithCanonicalMapping
-                    let escNFC = nfc.replacingOccurrences(of: "'", with: "'\\''")
-                    if nfc != nfd {
-                        let escNFD = nfd.replacingOccurrences(of: "'", with: "'\\''")
-                        return [
-                            "[ -e '\(escNFC)' ] && echo '\(escNFC)'",
-                            "[ -e '\(escNFD)' ] && echo '\(escNFC)'"
-                        ]
+                        AppLogger.log("📂 [handleUpload] Enumerated directory: \(url.path) — found \(folderFilesCount) files")
                     } else {
-                        return ["[ -e '\(escNFC)' ] && echo '\(escNFC)'"]
-                    }
-                }.joined(separator: "; ")
-                
-                let (code, out, _) = await Shell.runAsync(
-                    adb,
-                    args: ADBManager.deviceArgs(["shell", checks])
-                )
-                if code == 0 {
-                    for line in out.split(separator: "\n") {
-                        let path = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !path.isEmpty { conflictingPaths.insert(path) }
+                        AppLogger.log("📂 [handleUpload] Processing local file: \(url.path)")
+                        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                              let size = attrs[.size] as? UInt64 else {
+                            AppLogger.log("⚠️ [handleUpload] Failed to retrieve attributes for local file: \(url.path)", level: .warning)
+                            continue
+                        }
+                        let (safeFileName, _) = FileNameHelper.getSafeFilename(url.lastPathComponent)
+                        let nfcFileName = safeFileName.precomposedStringWithCanonicalMapping
+                        allItems.append((localPath: url.path, fileName: nfcFileName, fileSize: size, devicePath: path))
+                        shallowSearchDirs.insert(trimmedTargetPath)
                     }
                 }
-            }
+
+                AppLogger.log("📂 [handleUpload] Collected \(allItems.count) files to upload.")
+
+                guard !allItems.isEmpty else {
+                    return (allItems, remoteDirsToCreate, [], [])
+                }
+
+                let itemCount = allItems.count
+                await MainActor.run {
+                    manager.preparingMessage = "Checking for conflicts (\(itemCount) files)…"
+                }
+
+                // Deduplicate recursive roots so nested roots aren't scanned twice
+                var deduplicatedRoots: [String] = []
+                for candidate in recursiveSearchRoots.sorted(by: { $0.count < $1.count }) {
+                    let isCovered = deduplicatedRoots.contains { root in
+                        root == "/" || candidate == root || candidate.hasPrefix(root + "/")
+                    }
+                    if !isCovered {
+                        deduplicatedRoots.append(candidate)
+                    }
+                }
+
+                // Only shallow-scan directories that aren't already covered by a recursive root
+                let remainingShallowDirs = shallowSearchDirs.filter { dir in
+                    !deduplicatedRoots.contains { root in
+                        root == "/" || dir == root || dir.hasPrefix(root + "/")
+                    }
+                }.sorted()
+
+                var existingRawPaths = Set<String>()
+                var existingNFCPaths = Set<String>()
+
+                func collectFindOutput(_ out: String) {
+                    out.enumerateLines { line, _ in
+                        var cleaned = line.replacingOccurrences(of: "\r", with: "")
+                        while cleaned.contains("//") {
+                            cleaned = cleaned.replacingOccurrences(of: "//", with: "/")
+                        }
+                        guard !cleaned.isEmpty else { return }
+                        existingRawPaths.insert(cleaned)
+                        existingNFCPaths.insert(cleaned.precomposedStringWithCanonicalMapping)
+                    }
+                }
+
+                // 1. Recursive scan per dropped top-level folder (typically 1 adb shell call total)
+                let rootChunkSize = 20
+                for start in stride(from: 0, to: deduplicatedRoots.count, by: rootChunkSize) {
+                    let end = min(start + rootChunkSize, deduplicatedRoots.count)
+                    let chunk = deduplicatedRoots[start..<end]
+                    let cmd = chunk.flatMap { root -> [String] in
+                        let clean = (root.hasSuffix("/") && root.count > 1) ? String(root.dropLast()) : root
+                        let nfc = clean.precomposedStringWithCanonicalMapping
+                        let nfd = clean.decomposedStringWithCanonicalMapping
+                        let searchNFC = nfc == "/" ? "/" : nfc + "/"
+                        let escNFC = FileNameHelper.escapeForSingleQuotedShell(searchNFC)
+                        if nfc != nfd {
+                            let searchNFD = nfd == "/" ? "/" : nfd + "/"
+                            let escNFD = FileNameHelper.escapeForSingleQuotedShell(searchNFD)
+                            return [
+                                "find '\(escNFC)' 2>/dev/null",
+                                "find '\(escNFD)' 2>/dev/null"
+                            ]
+                        } else {
+                            return ["find '\(escNFC)' 2>/dev/null"]
+                        }
+                    }.joined(separator: "; ")
+
+                    let (_, out, _) = await Shell.runAsync(
+                        adb,
+                        args: ADBManager.deviceArgs(["shell", cmd])
+                    )
+                    if !out.isEmpty {
+                        collectFindOutput(out)
+                    }
+                }
+
+                // 2. Shallow (-maxdepth 1) scan for loose files or same-folder targets
+                let shallowChunkSize = 40
+                for start in stride(from: 0, to: remainingShallowDirs.count, by: shallowChunkSize) {
+                    let end = min(start + shallowChunkSize, remainingShallowDirs.count)
+                    let chunk = remainingShallowDirs[start..<end]
+                    let cmd = chunk.flatMap { dir -> [String] in
+                        let clean = (dir.hasSuffix("/") && dir.count > 1) ? String(dir.dropLast()) : dir
+                        let nfc = clean.precomposedStringWithCanonicalMapping
+                        let nfd = clean.decomposedStringWithCanonicalMapping
+                        let searchNFC = nfc == "/" ? "/" : nfc + "/"
+                        let escNFC = FileNameHelper.escapeForSingleQuotedShell(searchNFC)
+                        if nfc != nfd {
+                            let searchNFD = nfd == "/" ? "/" : nfd + "/"
+                            let escNFD = FileNameHelper.escapeForSingleQuotedShell(searchNFD)
+                            return [
+                                "find '\(escNFC)' -maxdepth 1 2>/dev/null",
+                                "find '\(escNFD)' -maxdepth 1 2>/dev/null"
+                            ]
+                        } else {
+                            return ["find '\(escNFC)' -maxdepth 1 2>/dev/null"]
+                        }
+                    }.joined(separator: "; ")
+
+                    let (_, out, _) = await Shell.runAsync(
+                        adb,
+                        args: ADBManager.deviceArgs(["shell", cmd])
+                    )
+                    if !out.isEmpty {
+                        collectFindOutput(out)
+                    }
+                }
+
+                return (allItems, remoteDirsToCreate, existingRawPaths, existingNFCPaths)
+            }.value
 
             await MainActor.run { manager.isPreparing = false }
 
-            if !conflictingPaths.isEmpty {
-                let conflictNames = allItems
-                    .filter { item in
-                        let p = fullDevicePath(item)
-                        return conflictingPaths.contains(p) ||
-                               conflictingPaths.contains(p.precomposedStringWithCanonicalMapping) ||
-                               conflictingPaths.contains(p.decomposedStringWithCanonicalMapping)
-                    }
-                    .map { $0.fileName }
+            var allItems = prepared.items
+            let remoteDirsToCreate = prepared.remoteDirsToCreate
+            let existingRawPaths = prepared.existingRawPaths
+            let existingNFCPaths = prepared.existingNFCPaths
 
+            guard !allItems.isEmpty else {
+                AppLogger.log("⚠️ [handleUpload] No files collected for upload. Exiting.", level: .warning)
+                return
+            }
+
+            let devicePaths = allItems.map { Self.fullDevicePath(fileName: $0.fileName, devicePath: $0.devicePath) }
+            let conflictingIndices = devicePaths.indices.filter { existingNFCPaths.contains(devicePaths[$0]) }
+
+            if !conflictingIndices.isEmpty {
                 try? await Task.sleep(nanoseconds: 350_000_000)
 
-                let choice = await MainActor.run {
-                    ConflictDialog.show(conflictNames: conflictNames, totalCount: allItems.count)
+                var skippedIndices = Set<Int>()
+                let totalConflicts = conflictingIndices.count
+
+                conflictLoop: for (conflictPos, itemIndex) in conflictingIndices.enumerated() {
+                    let item = allItems[itemIndex]
+                    let targetDevicePath = devicePaths[itemIndex]
+
+                    let choice = await MainActor.run {
+                        ConflictDialog.showSingleFileConflict(
+                            fileName: item.fileName,
+                            destinationPath: targetDevicePath,
+                            conflictIndex: conflictPos + 1,
+                            totalConflicts: totalConflicts
+                        )
+                    }
+
+                    switch choice {
+                    case .skipThisFile:
+                        skippedIndices.insert(itemIndex)
+                    case .overwriteThisFile:
+                        break
+                    case .skipAllDuplicates:
+                        for remainingIndex in conflictingIndices[conflictPos...] {
+                            skippedIndices.insert(remainingIndex)
+                        }
+                        break conflictLoop
+                    case .overwriteAllDuplicates:
+                        break conflictLoop
+                    case .stop:
+                        return
+                    }
                 }
 
-                switch choice {
-                case .replace: break
-                case .skip:
-                    allItems = allItems.filter { item in
-                        let p = fullDevicePath(item)
-                        return !conflictingPaths.contains(p) &&
-                               !conflictingPaths.contains(p.precomposedStringWithCanonicalMapping) &&
-                               !conflictingPaths.contains(p.decomposedStringWithCanonicalMapping)
+                if !skippedIndices.isEmpty {
+                    allItems = allItems.enumerated().compactMap { idx, item in
+                        skippedIndices.contains(idx) ? nil : item
                     }
-                case .cancel: return
                 }
             }
 
@@ -2716,9 +2832,16 @@ struct ContentView: View {
                 }
             }
 
+            let activeDirs = Set(allItems.map { $0.devicePath.precomposedStringWithCanonicalMapping })
+            let dirsToCreate = remoteDirsToCreate.filter { dir in
+                guard !existingRawPaths.contains(dir) else { return false }
+                return activeDirs.contains { activeDir in
+                    activeDir == dir || activeDir.hasPrefix(dir + "/") || dir == "/"
+                }
+            }
 
-            if !remoteDirsToCreate.isEmpty {
-                await ADBManager.batchCreateFolders(paths: Array(remoteDirsToCreate))
+            if !dirsToCreate.isEmpty {
+                await ADBManager.batchCreateFolders(paths: Array(dirsToCreate))
                 // Refresh list immediately so the newly created folders appear on screen
                 await loadFiles()
             }

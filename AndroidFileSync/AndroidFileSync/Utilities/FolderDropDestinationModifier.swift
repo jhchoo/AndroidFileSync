@@ -49,18 +49,8 @@ struct FolderDropDestinationModifier: ViewModifier {
         }
 
         // 2. External Mac files upload from Finder
-        Task {
-            var urls: [URL] = []
-            for provider in providers {
-                if let item = try? await provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier),
-                   let data = item as? Data,
-                   let url = URL(dataRepresentation: data, relativeTo: nil) {
-                    urls.append(url)
-                }
-            }
-            if !urls.isEmpty {
-                onUploadToFolder?(urls, targetFolder.path)
-            }
+        loadDroppedFileURLs(from: providers) { urls in
+            onUploadToFolder?(urls, targetFolder.path)
         }
         return true
     }
@@ -106,18 +96,8 @@ struct FolderPathDropDestinationModifier: ViewModifier {
             return true
         }
 
-        Task {
-            var urls: [URL] = []
-            for provider in providers {
-                if let item = try? await provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier),
-                   let data = item as? Data,
-                   let url = URL(dataRepresentation: data, relativeTo: nil) {
-                    urls.append(url)
-                }
-            }
-            if !urls.isEmpty {
-                onUploadToFolder?(urls, folderPath)
-            }
+        loadDroppedFileURLs(from: providers) { urls in
+            onUploadToFolder?(urls, folderPath)
         }
         return true
     }
@@ -162,20 +142,50 @@ struct BreadcrumbDropModifier: ViewModifier {
             return true
         }
 
-        Task {
-            var urls: [URL] = []
-            for provider in providers {
-                if let item = try? await provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier),
-                   let data = item as? Data,
-                   let url = URL(dataRepresentation: data, relativeTo: nil) {
-                    urls.append(url)
-                }
-            }
-            if !urls.isEmpty {
-                onUploadToFolder?(urls, targetPath)
-            }
+        loadDroppedFileURLs(from: providers) { urls in
+            onUploadToFolder?(urls, targetPath)
         }
         return true
+    }
+}
+
+func loadDroppedFileURLs(
+    from providers: [NSItemProvider],
+    completion: @escaping @MainActor ([URL]) -> Void
+) {
+    let lock = NSLock()
+    var indexed: [(Int, URL)] = []
+    let group = DispatchGroup()
+
+    for (index, provider) in providers.enumerated() {
+        group.enter()
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, error in
+            if let error {
+                print("⚠️ Failed to load dropped item: \(error)")
+            }
+            let resolved: URL?
+            if let url = item as? URL {
+                resolved = url
+            } else if let data = item as? Data {
+                resolved = URL(dataRepresentation: data, relativeTo: nil)
+            } else {
+                resolved = nil
+            }
+            if let resolved {
+                lock.lock()
+                indexed.append((index, resolved))
+                lock.unlock()
+            }
+            group.leave()
+        }
+    }
+
+    group.notify(queue: .main) {
+        let urls = indexed.sorted { $0.0 < $1.0 }.map(\.1)
+        guard !urls.isEmpty else { return }
+        Task { @MainActor in
+            completion(urls)
+        }
     }
 }
 

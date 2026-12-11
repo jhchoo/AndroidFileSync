@@ -814,27 +814,8 @@ struct FileBrowserView: View {
             }
 
             // 2. External Mac files upload from Finder
-            Task {
-                var urls: [URL] = []
-                for provider in providers {
-                    do {
-                        let item = try await provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier)
-                        if let url = item as? URL {
-                            urls.append(url)
-                        } else if let data = item as? Data,
-                                  let url = URL(dataRepresentation: data, relativeTo: nil) {
-                            urls.append(url)
-                        }
-                    } catch {
-                        print("⚠️ Failed to load dropped item: \(error)")
-                    }
-                }
-                
-                if !urls.isEmpty {
-                    await MainActor.run {
-                        onUpload(urls)
-                    }
-                }
+            loadDroppedFileURLs(from: providers) { urls in
+                onUpload(urls)
             }
             return true
         }
